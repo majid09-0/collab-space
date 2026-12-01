@@ -1,19 +1,52 @@
-// All AI calls go through ask(). Without ANTHROPIC_API_KEY it returns null and callers show a fallback.
+// All AI calls go through ask(). API errors are returned without exposing the key.
 async function ask(system, content, max = 500) {
-  const key = process.env.ANTHROPIC_API_KEY;
+  const key = String(process.env.ANTHROPIC_API_KEY || '').trim();
   if (!key) return null;
-  const resp = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify({
-      model: process.env.AI_MODEL || 'claude-sonnet-5-5',
-      max_tokens: max,
-      system,
-      messages: [{ role: 'user', content }],
-    }),
-  });
-  const data = await resp.json();
-  return data.content?.[0]?.text || 'AI error: ' + (data.error?.message || 'unknown');
+
+  try {
+    const configuredModel = String(process.env.AI_MODEL || '').trim();
+    const models = [...new Set([
+      configuredModel,
+      'claude-sonnet-4-5',
+      'claude-sonnet-4-5-20250929',
+      'claude-sonnet-4-20250514',
+      'claude-3-7-sonnet-20250219',
+      'claude-3-5-haiku-20241022',
+    ].filter(Boolean))];
+
+    for (const model of models) {
+      const resp = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: max,
+          system,
+          messages: [{ role: 'user', content }],
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        return data.content?.find((part) => part.type === 'text')?.text
+          || 'AI error: The model returned an empty response.';
+      }
+
+      const message = data.error?.message || `Anthropic request failed (${resp.status})`;
+      const unsupportedModel = /model.*not.*(found|supported)|not.*supported.*model/i.test(message);
+      if (unsupportedModel) continue;
+      return `AI error: ${message}`;
+    }
+    return 'AI error: The API key cannot access a supported Claude model.';
+  } catch (error) {
+    if (error?.name === 'TimeoutError') return 'AI error: Anthropic did not respond in 30 seconds.';
+    return 'AI error: Could not reach Anthropic. Check the server internet connection.';
+  }
 }
 
 export async function summarize(text) {
